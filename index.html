@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prediction Warnings Map</title>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css">
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+
+  <style>
+    html, body { margin: 0; height: 100%; font-family: Arial, sans-serif; background: #111; color: #eee; }
+    #app { display: grid; grid-template-columns: 1fr 340px; height: 100vh; width: 100vw; }
+    #map { height: 100%; width: 100%; }
+    #sidebar { background: #1a1a1a; border-left: 1px solid #333; padding: 14px; overflow-y: auto; }
+    h1 { font-size: 18px; margin: 0 0 12px 0; }
+    h2 { font-size: 15px; margin: 18px 0 8px 0; border-bottom: 1px solid #333; padding-bottom: 6px; }
+    label { display:block; font-size:13px; margin:10px 0 5px; color:#cfcfcf; }
+    select, button, textarea {
+      width:100%; box-sizing:border-box; border-radius:8px; border:1px solid #444;
+      background:#262626; color:#fff; padding:10px; font-size:14px;
+    }
+    button { cursor:pointer; background:#2c6bed; border:none; margin-top:10px; font-weight:bold; }
+    button.secondary { background:#444; }
+    button.danger { background:#b3261e; }
+    .small { font-size:12px; color:#aaa; line-height:1.4; }
+    .warning-card { background:#232323; border:1px solid #333; border-radius:10px; padding:10px; margin-bottom:10px; }
+    .warning-title { font-weight:bold; margin-bottom:5px; }
+    .warning-meta { font-size:12px; color:#bbb; margin-bottom:6px; }
+    .warning-actions { display:flex; gap:8px; }
+    .warning-actions button { margin-top:0; padding:8px; font-size:12px; }
+    .legend {
+      background: rgba(20,20,20,0.9); color:#fff; padding:10px 12px; border-radius:10px;
+      line-height:1.5; border:1px solid #333;
+    }
+    .swatch { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:middle; }
+    .leaflet-container { background: #0b0f14; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="map"></div>
+
+    <div id="sidebar">
+      <h1>Prediction Warnings</h1>
+      <div class="small">
+        Draw a polygon, choose a warning type and duration, then save it.
+      </div>
+
+      <h2>Create warning</h2>
+
+      <label for="warningType">Warning type</label>
+      <select id="warningType">
+        <option value="Tornado Warning">Tornado Warning</option>
+        <option value="Severe Thunderstorm Warning">Severe Thunderstorm Warning</option>
+        <option value="Flash Flood Warning">Flash Flood Warning</option>
+        <option value="Wind Advisory">Wind Advisory</option>
+        <option value="Winter Storm Warning">Winter Storm Warning</option>
+        <option value="Heat Advisory">Heat Advisory</option>
+      </select>
+
+      <label for="durationMinutes">Duration</label>
+      <select id="durationMinutes">
+        <option value="15">15 minutes</option>
+        <option value="30">30 minutes</option>
+        <option value="45">45 minutes</option>
+        <option value="60">1 hour</option>
+        <option value="120">2 hours</option>
+        <option value="180">3 hours</option>
+        <option value="360" selected>6 hours</option>
+        <option value="720">12 hours</option>
+        <option value="1440">24 hours</option>
+      </select>
+
+      <label for="warningText">Message</label>
+      <textarea id="warningText" rows="4" placeholder="Optional notes for this prediction warning..."></textarea>
+
+      <button id="startDrawBtn">Draw prediction warning</button>
+      <button id="clearDraftBtn" class="secondary">Clear draft</button>
+      <button id="saveBtn">Save warning</button>
+      <button id="clearAllBtn" class="danger">Clear all saved warnings</button>
+
+      <h2>Shared warnings</h2>
+      <div id="warningsList"></div>
+
+      <h2>Status</h2>
+      <div class="small" id="statusText">Loading NWS alerts...</div>
+    </div>
+  </div>
+
+  <script>
+    const map = L.map('map').setView([35.2271, -80.8431], 6);
+
+    const terrain = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenTopoMap contributors',
+      maxZoom: 17
+    }).addTo(map);
+
+    const radar = L.tileLayer(
+      'https://tile.openstreetmap.fr/hot/{z}/{x}/{y}.png',
+      {
+        attribution: 'Fallback overlay',
+        opacity: 0.25
+      }
+    ).addTo(map);
+
+    const nwsAlertsLayer = L.geoJSON(null, {
+      style: feature => {
+        const event = feature?.properties?.event || '';
+        let color = '#ff3b30';
+        if (event.includes('Flood')) color = '#00c2ff';
+        if (event.includes('Winter')) color = '#7c4dff';
+        if (event.includes('Heat')) color = '#ff9f0a';
+        return { color, weight: 2, fillOpacity: 0.15 };
+      },
+      onEachFeature: (feature, layer) => {
+        const p = feature.properties || {};
+        layer.bindPopup(
+          `<b>${p.event || 'NWS Alert'}</b><br>${p.headline || ''}<br><small>${(p.description || '').slice(0, 300)}</small>`
+        );
+      }
+    }).addTo(map);
+
+    const drawItems = new L.FeatureGroup().addTo(map);
+
+    const drawControl = new L.Control.Draw({
+      edit: { featureGroup: drawItems, remove: true },
+      draw: {
+        polygon: {
+          allowIntersection: false,
+          shapeOptions: {
+            color: '#00e5ff',
+            weight: 3,
+            fillColor: '#00e5ff',
+            fillOpacity: 0.2
+          }
+        },
+        rectangle: false,
+        circle: false,
+        circlemarker: false,
+        marker: false,
+        polyline: false
+      }
+    });
+    map.addControl(drawControl);
+
+    const warningTypeEl = document.getElementById('warningType');
+    const durationMinutesEl = document.getElementById('durationMinutes');
+    const warningTextEl = document.getElementById('warningText');
+    const warningsListEl = document.getElementById('warningsList');
+    const statusTextEl = document.getElementById('statusText');
+
+    let draftLayer = null;
+    let savedWarnings = JSON.parse(localStorage.getItem('predictionWarnings') || '[]');
+
+    function getColorForType(type) {
+      if (type === 'Tornado Warning') return '#ff3b30';
+      if (type === 'Severe Thunderstorm Warning') return '#ff9500';
+      if (type === 'Flash Flood Warning') return '#00c2ff';
+      if (type === 'Winter Storm Warning') return '#a855f7';
+      if (type === 'Heat Advisory') return '#ffcc00';
+      return '#00e5ff';
+    }
+
+    function reloadSavedWarningsOnMap() {
+      map.eachLayer(layer => {
+        if (layer instanceof L.GeoJSON && layer.options && layer.options.isSavedPrediction) {
+          map.removeLayer(layer);
+        }
+      });
+
+      L.geoJSON(savedWarnings.map(w => w.geojson), {
+        isSavedPrediction: true,
+        style: feature => {
+          const match = savedWarnings.find(w => w.id === feature.properties?.id);
+          const color = match?.color || '#00e5ff';
+          return { color, weight: 3, fillColor: color, fillOpacity: 0.15 };
+        },
+        onEachFeature: (feature, lyr) => {
+          const match = savedWarnings.find(w => w.id === feature.properties?.id);
+          if (!match) return;
+          lyr.bindPopup(
+            `<b>${match.type}</b><br>Duration: ${match.durationMinutes} minutes<br>Ends: ${new Date(match.endsAt).toLocaleString()}<br>${match.message || ''}`
+          );
+        }
+      }).addTo(map);
+    }
+
+    function renderWarningsList() {
+      warningsListEl.innerHTML = '';
+      if (!savedWarnings.length) {
+        warningsListEl.innerHTML = '<div class="small">No saved prediction warnings yet.</div>';
+        return;
+      }
+
+      savedWarnings
+        .slice()
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+        .forEach(w => {
+          const div = document.createElement('div');
+          div.className = 'warning-card';
+          div.innerHTML = `
+            <div class="warning-title">${w.type}</div>
+            <div class="warning-meta">
+              Duration: ${w.durationMinutes} minutes<br>
+              Created: ${new Date(w.createdAt).toLocaleString()}
+            </div>
+            <div class="small">${w.message || 'No message provided.'}</div>
+            <div class="warning-actions" style="margin-top:10px;">
+              <button data-view="${w.id}">View</button>
+              <button class="secondary" data-delete="${w.id}">Delete</button>
+            </div>
+          `;
+          warningsListEl.appendChild(div);
+        });
+
+      warningsListEl.querySelectorAll('[data-view]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const w = savedWarnings.find(x => x.id === btn.dataset.view);
+          if (!w) return;
+          const layer = L.geoJSON(w.geojson, {
+            style: {
+              color: w.color,
+              weight: 3,
+              fillColor: w.color,
+              fillOpacity: 0.2
+            }
+          }).addTo(map);
+          map.fitBounds(layer.getBounds());
+          layer.bindPopup(`<b>${w.type}</b><br>Ends: ${new Date(w.endsAt).toLocaleString()}<br>${w.message || ''}`).openPopup();
+        });
+      });
+
+      warningsListEl.querySelectorAll('[data-delete]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          savedWarnings = savedWarnings.filter(x => x.id !== btn.dataset.delete);
+          localStorage.setItem('predictionWarnings', JSON.stringify(savedWarnings));
+          renderWarningsList();
+          reloadSavedWarningsOnMap();
+        });
+      });
+    }
+
+    function saveDraftLayerToList() {
+      if (!draftLayer) {
+        alert('Draw a polygon first.');
+        return;
+      }
+
+      const type = warningTypeEl.value;
+      const durationMinutes = Number(durationMinutesEl.value);
+      const message = warningTextEl.value.trim();
+      const createdAt = new Date();
+      const endsAt = new Date(createdAt.getTime() + durationMinutes * 60 * 1000);
+      const color = getColorForType(type);
+      const geojson = draftLayer.toGeoJSON();
+      const id = crypto.randomUUID();
+
+      geojson.properties = { id, type, durationMinutes, message, createdAt: createdAt.toISOString(), endsAt: endsAt.toISOString() };
+
+      const warning = { id, type, durationMinutes, message, createdAt: createdAt.toISOString(), endsAt: endsAt.toISOString(), color, geojson };
+      savedWarnings.push(warning);
+      localStorage.setItem('predictionWarnings', JSON.stringify(savedWarnings));
+
+      draftLayer.setStyle({ color, fillColor: color, fillOpacity: 0.2, weight: 3 });
+      draftLayer.bindPopup(`<b>${type}</b><br>Duration: ${durationMinutes} minutes<br>Ends: ${endsAt.toLocaleString()}<br>${message || ''}`);
+
+      draftLayer = null;
+      warningTextEl.value = '';
+      renderWarningsList();
+      reloadSavedWarningsOnMap();
+      alert('Prediction warning saved.');
+    }
+
+    map.on(L.Draw.Event.CREATED, function (e) {
+      if (draftLayer) drawItems.removeLayer(draftLayer);
+      draftLayer = e.layer;
+      drawItems.addLayer(draftLayer);
+      draftLayer.bindPopup('Draft warning. Click save to publish.').openPopup();
+    });
+
+    document.getElementById('startDrawBtn').addEventListener('click', () => {
+      new L.Draw.Polygon(map, drawControl.options.draw.polygon).enable();
+    });
+
+    document.getElementById('clearDraftBtn').addEventListener('click', () => {
+      if (draftLayer) {
+        drawItems.removeLayer(draftLayer);
+        draftLayer = null;
+      }
+    });
+
+    document.getElementById('saveBtn').addEventListener('click', saveDraftLayerToList);
+
+    document.getElementById('clearAllBtn').addEventListener('click', () => {
+      if (!confirm('Delete all saved prediction warnings from this browser?')) return;
+      savedWarnings = [];
+      localStorage.removeItem('predictionWarnings');
+      renderWarningsList();
+      reloadSavedWarningsOnMap();
+    });
+
+    async function loadNwsAlerts() {
+      try {
+        const res = await fetch('https://api.weather.gov/alerts/active', {
+          headers: {
+            'User-Agent': 'PredictionWarningsMap/1.0 (charlie@example.com)',
+            'Accept': 'application/geo+json'
+          }
+        });
+
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        nwsAlertsLayer.clearLayers();
+        nwsAlertsLayer.addData(data.features || []);
+        statusTextEl.textContent = `Loaded ${data.features?.length || 0} active NWS alerts.`;
+      } catch (err) {
+        console.error(err);
+        statusTextEl.textContent = 'Could not load NWS alerts right now.';
+      }
+    }
+
+    const legend = L.control({ position: 'bottomleft' });
+    legend.onAdd = function () {
+      const div = L.DomUtil.create('div', 'legend');
+      div.innerHTML = `
+        <div><span class="swatch" style="background:#ff3b30"></span>Tornado / severe</div>
+        <div><span class="swatch" style="background:#00c2ff"></span>Flood</div>
+        <div><span class="swatch" style="background:#a855f7"></span>Winter</div>
+        <div><span class="swatch" style="background:#ff9f0a"></span>Heat</div>
+        <div><span class="swatch" style="background:#00e5ff"></span>Prediction warnings</div>
+      `;
+      return div;
+    };
+    legend.addTo(map);
+
+    L.control.layers(
+      { "Topo map": terrain, "Fallback overlay": radar },
+      { "NWS Active Alerts": nwsAlertsLayer, "Prediction draft layer": drawItems },
+      { collapsed: false }
+    ).addTo(map);
+
+    renderWarningsList();
+    reloadSavedWarningsOnMap();
+    loadNwsAlerts();
+    setInterval(loadNwsAlerts, 5 * 60 * 1000);
+  </script>
+</body>
+</html>
